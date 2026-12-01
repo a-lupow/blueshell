@@ -511,6 +511,12 @@ pub const Application = extern struct {
         priv.winproto.deinit();
         priv.open_uri.deinit();
         priv.global_shortcuts.unref();
+        // Kill ptyxis-agent so its bwrap sandbox (and xdg-dbus-proxy) exit with us.
+        if (priv.container_client) |*c| {
+            c.deinit();
+            priv.container_client = null;
+        }
+
         if (priv.saved_language) |language| alloc.free(language);
         if (gdk.Display.getDefault()) |display| {
             gtk.StyleContext.removeProviderForDisplay(
@@ -1615,10 +1621,10 @@ pub const Application = extern struct {
             });
             return;
         };
-        errdefer client.deinit();
 
         const store = client.listAsModel() catch |err| {
             log.warn("ListContainers failed: {s}", .{@errorName(err)});
+            client.deinit();
             return;
         };
 
