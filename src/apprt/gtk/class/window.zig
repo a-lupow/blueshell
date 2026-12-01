@@ -490,6 +490,7 @@ pub const Window = extern struct {
                 .shell_integration = overrides.shell_integration,
                 .working_directory = overrides.working_directory,
                 .title = overrides.title,
+                .container_spawn_token = overrides.container_spawn_token,
             },
         );
 
@@ -2246,8 +2247,15 @@ pub const Window = extern struct {
         const app = Application.default();
         const token = app.allocContainerSpawnToken();
 
-        spawnInContainerById(self, id, token) catch |err| {
+        // Subscribe before Spawn: a shell that dies at once would
+        // otherwise emit Exited before anyone is listening.
+        const watch = if (app.containerClient()) |client| ContainerExitWatch.create(client.bus) else null;
+
+        const proc_path = spawnInContainerById(self, id, token) catch |err| {
             log.warn("spawnInContainerById({s}) failed: {s}", .{ id, @errorName(err) });
+            if (watch) |w| {
+                w.cancel();
+            }
             // Clean up any pending spawn transaction that might have been stashed
             app.abortPendingContainerSpawn(token);
             // Fall back to a host tab on failure so the user gets feedback.
@@ -2260,6 +2268,7 @@ pub const Window = extern struct {
         // The remaining fields are explicitly null (same as Overrides.none):
         // a container tab inherits command/shell/workdir/title from config
         // and metadata, not from action overrides.
+        defer self.alloc().free(proc_path);
         const parent_surface = if (self.getActiveSurface()) |v| v.core() else null;
         _ = self.newTabPage(parent_surface, .tab, .{
             .command = null,
@@ -2268,6 +2277,16 @@ pub const Window = extern struct {
             .title = null,
             .container_spawn_token = token,
         });
+
+        // The agent, not us, is the shell's parent: its Exited/Signaled
+        // D-Bus signals are our only notice that the shell is gone.
+        if (watch) |w| {
+            if (self.getActiveSurface()) |surface| {
+                w.attach(proc_path, surface);
+            } else {
+                w.cancel();
+            }
+        }
 
         // Consume metadata and apply container title + icon to the freshly-created TabPage.
         // If the surface failed to initialize or didn't match the token, takePendingContainerMetadata
@@ -2327,13 +2346,16 @@ pub const Window = extern struct {
     pub fn smokeSpawnInContainer(self: *Self, id: []const u8) void {
         const app = Application.default();
         const token = app.allocContainerSpawnToken();
-        spawnInContainerById(self, id, token) catch |err| {
+        const proc_path = spawnInContainerById(self, id, token) catch |err| {
             log.warn("smokeSpawnInContainer({s}) failed: {s}", .{ id, @errorName(err) });
             app.abortPendingContainerSpawn(token);
+            return;
         };
+        self.alloc().free(proc_path);
     }
 
-    fn spawnInContainerById(self: *Self, id: []const u8, token: u64) !void {
+    /// Returns the agent's process object path; caller frees with self.alloc().
+    fn spawnInContainerById(self: *Self, id: []const u8, token: u64) ![:0]u8 {
         const app = Application.default();
         const store = app.containerModel() orelse return error.NoAgent;
         const client_ptr = app.containerClient() orelse return error.NoAgent;
@@ -2410,7 +2432,7 @@ pub const Window = extern struct {
             slave_fd,
             &env,
         );
-        defer self.alloc().free(proc_path);
+        errdefer self.alloc().free(proc_path);
 
         log.info("Container.Spawn ok: proc_path={s}", .{proc_path});
 
@@ -2437,6 +2459,8 @@ pub const Window = extern struct {
             .title = title_copy,
             .icon = icon_copy,
         });
+
+        return proc_path;
     }
 
     fn alloc(_: *Self) std.mem.Allocator {
@@ -2922,4 +2946,138 @@ pub const Window = extern struct {
         pub const bindTemplateChildPrivate = C.Class.bindTemplateChildPrivate;
         pub const bindTemplateCallback = C.Class.bindTemplateCallback;
     };
+};
+
+/// Delivers a container shell's exit to its surface. The shell is a child
+/// of ptyxis-agent, so the agent's org.gnome.Ptyxis.Process signals are the
+/// only way we learn it exited.
+///
+/// Created before Spawn (the process path is not known yet), so it listens
+/// on every process and filters by path once attach() sets it. Spawn is a
+/// sync call, so no signal is dispatched before attach() runs.
+const ContainerExitWatch = struct {
+    bus: *gio.DBusConnection,
+    subscription: c_uint = 0,
+    proc_path: ?[:0]u8 = null,
+    surface: WeakRef(Surface) = .empty,
+    start: std.Io.Timestamp,
+    exit_code: u32 = 0,
+
+    fn create(bus: *gio.DBusConnection) ?*ContainerExitWatch {
+        const watch = std.heap.c_allocator.create(ContainerExitWatch) catch {
+            log.warn("out of memory watching container process", .{});
+
+            return null;
+        };
+        watch.* = .{ .bus = bus, .start = .now(global.io(), .awake) };
+        watch.subscription = bus.signalSubscribe(
+            null,
+            "org.gnome.Ptyxis.Process",
+            null,
+            null,
+            null,
+            .{},
+            onSignal,
+            watch,
+            null,
+        );
+
+        return watch;
+    }
+
+    fn attach(self: *ContainerExitWatch, proc_path: [:0]const u8, surface: *Surface) void {
+        self.proc_path = std.heap.c_allocator.dupeZ(u8, proc_path) catch {
+            log.warn("out of memory watching container process {s}", .{proc_path});
+            self.cancel();
+
+            return;
+        };
+        self.surface.set(surface);
+    }
+
+    fn cancel(self: *ContainerExitWatch) void {
+        if (self.subscription != 0) {
+            self.bus.signalUnsubscribe(self.subscription);
+            self.subscription = 0;
+        }
+
+        if (self.proc_path) |p| {
+            std.heap.c_allocator.free(p);
+        }
+
+        self.surface.deinit();
+        std.heap.c_allocator.destroy(self);
+    }
+
+    fn onSignal(
+        _: *gio.DBusConnection,
+        _: ?[*:0]const u8,
+        object_path: [*:0]const u8,
+        _: [*:0]const u8,
+        signal_name: [*:0]const u8,
+        params: *glib.Variant,
+        ud: ?*anyopaque,
+    ) callconv(.c) void {
+        const watch: *ContainerExitWatch = @ptrCast(@alignCast(ud orelse return));
+        const path = watch.proc_path orelse return;
+
+        if (!std.mem.eql(u8, std.mem.span(object_path), path)) {
+            return;
+        }
+
+        const name = std.mem.span(signal_name);
+
+        var value: i32 = 0;
+        params.get("(i)", &value);
+
+        // Exited carries the plain exit code (g_subprocess_get_exit_status);
+        // Signaled a signal number. 128+N matches how shells report a signal.
+        if (std.mem.eql(u8, name, "Exited")) {
+            watch.exit_code = @bitCast(value);
+        } else if (std.mem.eql(u8, name, "Signaled")) {
+            watch.exit_code = 128 + @as(u32, @bitCast(value));
+        } else {
+            return;
+        }
+
+        watch.bus.signalUnsubscribe(watch.subscription);
+        watch.subscription = 0;
+
+        if (watch.deliver()) {
+            watch.cancel();
+
+            return;
+        }
+
+        // An instant exit can beat the surface's realize; retry until it has a core.
+        _ = glib.timeoutAdd(50, retryDeliver, watch);
+    }
+
+    fn retryDeliver(ud: ?*anyopaque) callconv(.c) c_int {
+        const watch: *ContainerExitWatch = @ptrCast(@alignCast(ud orelse return 0));
+
+        if (watch.deliver()) {
+            watch.cancel();
+
+            return 0;
+        }
+
+        return 1;
+    }
+
+    /// True when done: delivered, or the surface is gone.
+    fn deliver(self: *ContainerExitWatch) bool {
+        const surface = self.surface.get() orelse return true;
+        defer surface.unref();
+
+        const core = surface.core() orelse return false;
+        core.handleMessage(.{ .child_exited = .{
+            .exit_code = self.exit_code,
+            .runtime_ms = @intCast(@max(0, self.start.untilNow(global.io(), .awake).toMilliseconds())),
+        } }) catch |err| {
+            log.warn("container child_exited failed err={}", .{err});
+        };
+
+        return true;
+    }
 };

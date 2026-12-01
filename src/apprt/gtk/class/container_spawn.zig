@@ -97,119 +97,157 @@ test "PendingContainerSpawn: deinit cleans up untaken fd" {
     try testing.expectEqual(@as(usize, 0), bytes_read);
 }
 
-test "PendingContainerSpawn: mock application store token matching and rejection" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
+/// The single in-flight container spawn, handed off in two parts: the
+/// surface takes the master fd (on its first resize) and the window takes
+/// the title/icon. Either may go first; whoever goes last frees the slot.
+pub const ContainerSpawnStore = struct {
+    pending: ?PendingContainerSpawn = null,
+    next_token: u64 = 1,
 
-    const MockAppStore = struct {
-        pending_container_spawn: ?PendingContainerSpawn = null,
-        next_container_spawn_token: u64 = 1,
-
-        pub fn allocContainerSpawnToken(self: *@This()) u64 {
-            const token = self.next_container_spawn_token;
-            self.next_container_spawn_token +%= 1;
-            if (self.next_container_spawn_token == 0) self.next_container_spawn_token = 1;
-            return token;
-        }
-
-        pub fn setPendingContainerSpawn(self: *@This(), spawn: PendingContainerSpawn) void {
-            if (self.pending_container_spawn) |*existing| {
-                existing.deinit(alloc);
-            }
-            self.pending_container_spawn = spawn;
-        }
-
-        pub fn takePendingContainerMasterFd(self: *@This(), token: u64) ?c_int {
-            if (self.pending_container_spawn) |*spawn| {
-                if (spawn.token == token) {
-                    return spawn.takeMasterFd();
-                }
-            }
-            return null;
-        }
-
-        pub const Meta = struct {
-            title: ?[:0]const u8,
-            icon: ?[:0]const u8,
-        };
-
-        pub fn takePendingContainerMetadata(self: *@This(), token: u64) ?Meta {
-            if (self.pending_container_spawn) |*spawn| {
-                if (spawn.token == token) {
-                    const meta = Meta{
-                        .title = spawn.title,
-                        .icon = spawn.icon,
-                    };
-                    spawn.title = null;
-                    spawn.icon = null;
-                    spawn.deinit(alloc);
-                    self.pending_container_spawn = null;
-                    return meta;
-                }
-            }
-            return null;
-        }
-
-        pub fn abortPendingContainerSpawn(self: *@This(), token: u64) void {
-            if (self.pending_container_spawn) |*spawn| {
-                if (spawn.token == token) {
-                    spawn.deinit(alloc);
-                    self.pending_container_spawn = null;
-                }
-            }
-        }
-
-        pub fn deinit(self: *@This()) void {
-            if (self.pending_container_spawn) |*spawn| {
-                spawn.deinit(alloc);
-                self.pending_container_spawn = null;
-            }
-        }
+    pub const Metadata = struct {
+        title: ?[:0]const u8 = null,
+        icon: ?[:0]const u8 = null,
     };
 
-    var store = MockAppStore{};
-    defer store.deinit();
+    pub fn allocToken(self: *ContainerSpawnStore) u64 {
+        const token = self.next_token;
+        self.next_token +%= 1;
 
-    const token1 = store.allocContainerSpawnToken();
-    try testing.expectEqual(@as(u64, 1), token1);
+        if (self.next_token == 0) {
+            self.next_token = 1;
+        }
 
-    // Stash spawn for token1
-    const pipe_fds = try compat_fd.pipe();
-    const read_fd = pipe_fds[0];
-    const write_fd = pipe_fds[1];
-    defer compat_fd.close(read_fd);
-
-    store.setPendingContainerSpawn(.{
-        .token = token1,
-        .master_fd = write_fd,
-        .title = try alloc.dupeZ(u8, "alpine-dev"),
-        .icon = try alloc.dupeZ(u8, "container-generic-symbolic"),
-    });
-
-    // Mismatched token (unrelated surface or token2) MUST return null and not consume
-    const wrong_token: u64 = 999;
-    try testing.expectEqual(@as(?c_int, null), store.takePendingContainerMasterFd(wrong_token));
-    try testing.expect(store.takePendingContainerMetadata(wrong_token) == null);
-
-    // Matching token successfully consumes master fd
-    const fd = store.takePendingContainerMasterFd(token1);
-    try testing.expectEqual(@as(?c_int, write_fd), fd);
-    // Second take on matching token returns null (already taken)
-    try testing.expectEqual(@as(?c_int, null), store.takePendingContainerMasterFd(token1));
-
-    // Metadata consumption succeeds and clears transaction
-    const meta = store.takePendingContainerMetadata(token1);
-    try testing.expect(meta != null);
-    if (meta) |m| {
-        defer if (m.title) |t| alloc.free(t);
-        defer if (m.icon) |i| alloc.free(i);
-        try testing.expectEqualStrings("alpine-dev", m.title.?);
-        try testing.expectEqualStrings("container-generic-symbolic", m.icon.?);
+        return token;
     }
-    try testing.expect(store.pending_container_spawn == null);
 
-    // Close the consumed write_fd manually to verify clean test state
-    compat_fd.close(write_fd);
+    /// Replaces (and frees) any older pending spawn.
+    pub fn set(self: *ContainerSpawnStore, alloc: std.mem.Allocator, spawn: PendingContainerSpawn) void {
+        self.deinit(alloc);
+        self.pending = spawn;
+    }
+
+    pub fn takeMasterFd(self: *ContainerSpawnStore, alloc: std.mem.Allocator, token: u64) ?c_int {
+        const spawn = self.match(token) orelse return null;
+        const fd = spawn.takeMasterFd();
+
+        if (spawn.title == null and spawn.icon == null) {
+            self.deinit(alloc);
+        }
+
+        return fd;
+    }
+
+    /// Caller owns the returned strings.
+    pub fn takeMetadata(self: *ContainerSpawnStore, alloc: std.mem.Allocator, token: u64) ?Metadata {
+        const spawn = self.match(token) orelse return null;
+        const meta: Metadata = .{ .title = spawn.title, .icon = spawn.icon };
+        spawn.title = null;
+        spawn.icon = null;
+
+        if (spawn.master_fd < 0) {
+            self.deinit(alloc);
+        }
+
+        return meta;
+    }
+
+    pub fn abort(self: *ContainerSpawnStore, alloc: std.mem.Allocator, token: u64) void {
+        if (self.match(token) != null) {
+            self.deinit(alloc);
+        }
+    }
+
+    pub fn deinit(self: *ContainerSpawnStore, alloc: std.mem.Allocator) void {
+        if (self.pending) |*spawn| {
+            spawn.deinit(alloc);
+            self.pending = null;
+        }
+    }
+
+    fn match(self: *ContainerSpawnStore, token: u64) ?*PendingContainerSpawn {
+        if (self.pending) |*spawn| {
+            if (spawn.token == token) {
+                return spawn;
+            }
+        }
+
+        return null;
+    }
+};
+
+fn testSpawn(alloc: std.mem.Allocator, token: u64, fd: c_int) !PendingContainerSpawn {
+    return .init(token, fd, try alloc.dupeZ(u8, "alpine-dev"), try alloc.dupeZ(u8, "container-generic-symbolic"));
+}
+
+fn freeMeta(alloc: std.mem.Allocator, meta: ContainerSpawnStore.Metadata) void {
+    if (meta.title) |t| {
+        alloc.free(t);
+    }
+
+    if (meta.icon) |i| {
+        alloc.free(i);
+    }
+}
+
+test "ContainerSpawnStore: wrong token is rejected and consumes nothing" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var store: ContainerSpawnStore = .{};
+    defer store.deinit(alloc);
+
+    const fds = try compat_fd.pipe();
+    defer compat_fd.close(fds[0]);
+    const token = store.allocToken();
+    store.set(alloc, try testSpawn(alloc, token, fds[1]));
+
+    try testing.expectEqual(@as(?c_int, null), store.takeMasterFd(alloc, 999));
+    try testing.expect(store.takeMetadata(alloc, 999) == null);
+    try testing.expect(store.pending != null);
+}
+
+test "ContainerSpawnStore: fd first, then metadata frees the slot" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var store: ContainerSpawnStore = .{};
+    defer store.deinit(alloc);
+
+    const fds = try compat_fd.pipe();
+    defer compat_fd.close(fds[0]);
+    const token = store.allocToken();
+    store.set(alloc, try testSpawn(alloc, token, fds[1]));
+
+    const fd = store.takeMasterFd(alloc, token);
+    try testing.expectEqual(@as(?c_int, fds[1]), fd);
+    defer compat_fd.close(fds[1]);
+    try testing.expectEqual(@as(?c_int, null), store.takeMasterFd(alloc, token));
+
+    const meta = store.takeMetadata(alloc, token).?;
+    defer freeMeta(alloc, meta);
+    try testing.expectEqualStrings("alpine-dev", meta.title.?);
+    try testing.expect(store.pending == null);
+}
+
+test "ContainerSpawnStore: metadata first keeps the fd open for the surface" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var store: ContainerSpawnStore = .{};
+    defer store.deinit(alloc);
+
+    const fds = try compat_fd.pipe();
+    defer compat_fd.close(fds[0]);
+    const token = store.allocToken();
+    store.set(alloc, try testSpawn(alloc, token, fds[1]));
+
+    const meta = store.takeMetadata(alloc, token).?;
+    defer freeMeta(alloc, meta);
+    try testing.expect(store.pending != null);
+
+    const fd = store.takeMasterFd(alloc, token).?;
+    defer compat_fd.close(fd);
+    try testing.expect(store.pending == null);
+
+    // The fd must still be open: writing to it succeeds.
+    try testing.expectEqual(@as(isize, 1), std.c.write(fd, "x", 1));
 }
 
 test "PendingContainerSpawn: pre-handoff abort cleans up pipe" {
