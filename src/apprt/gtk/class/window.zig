@@ -25,6 +25,7 @@ const Common = @import("../class.zig").Common;
 const Config = @import("config.zig").Config;
 const Application = @import("application.zig").Application;
 const PtyxisContainer = @import("container_object.zig").Container;
+const container_spawn = @import("container_spawn.zig");
 const window_leader = @import("window_leader.zig");
 const CloseConfirmationDialog = @import("close_confirmation_dialog.zig").CloseConfirmationDialog;
 const SplitTree = @import("split_tree.zig").SplitTree;
@@ -2463,9 +2464,18 @@ pub const Window = extern struct {
 
         log.info("opened slave: {s} fd={d}", .{ slave_path, slave_fd });
 
-        // Build argv: prefer the shell from $SHELL, default /bin/bash.
+        // Build argv from the configured `command` (the active profile's
+        // default command), like a host tab. Without one, fall back to
+        // $SHELL, then /bin/bash.
         const shell = global.environ().getPosix("SHELL") orelse "/bin/bash";
-        const argv = [_][]const u8{shell};
+        const command: ?configpkg.Command = command: {
+            const config = self.getConfig() orelse break :command null;
+
+            break :command config.get().command;
+        };
+        const argv = try container_spawn.containerArgv(self.alloc(), command, shell);
+        defer self.alloc().free(argv);
+
         const cwd = global.environ().getPosix("HOME") orelse "/";
 
         // Minimal env: TERM + HOME + USER + PATH.
@@ -2483,7 +2493,7 @@ pub const Window = extern struct {
         const proc_path = try client_ptr.spawnInContainer(
             cpath,
             cwd,
-            &argv,
+            argv,
             slave_fd,
             &env,
         );

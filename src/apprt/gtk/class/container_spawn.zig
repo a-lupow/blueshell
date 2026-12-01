@@ -1,5 +1,69 @@
 const std = @import("std");
 const compat_fd = @import("../../../lib/compat/fd.zig");
+const Command = @import("../../../config/command.zig").Command;
+
+/// Build the argv the agent runs inside a container, honoring the
+/// configured `command` the same way a host tab does: a shell command
+/// runs through the container's `/bin/sh -c`, a `direct:` command runs
+/// as-is. With no command configured, `fallback_shell` runs.
+///
+/// The returned slice borrows its strings from `command` and
+/// `fallback_shell`; the caller frees only the slice itself.
+pub fn containerArgv(
+    alloc: std.mem.Allocator,
+    command: ?Command,
+    fallback_shell: []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    const cmd = command orelse {
+        return try alloc.dupe([]const u8, &.{fallback_shell});
+    };
+
+    switch (cmd) {
+        .shell => |v| {
+            return try alloc.dupe([]const u8, &.{ "/bin/sh", "-c", v });
+        },
+        .direct => |args| {
+            const argv = try alloc.alloc([]const u8, args.len);
+            for (args, argv) |src, *dst| {
+                dst.* = src;
+            }
+
+            return argv;
+        },
+    }
+}
+
+test "containerArgv: no command falls back to the shell" {
+    const alloc = std.testing.allocator;
+    const argv = try containerArgv(alloc, null, "/bin/bash");
+    defer alloc.free(argv);
+
+    try std.testing.expectEqual(@as(usize, 1), argv.len);
+    try std.testing.expectEqualStrings("/bin/bash", argv[0]);
+}
+
+test "containerArgv: shell command runs through /bin/sh -c" {
+    const alloc = std.testing.allocator;
+    const value = "sh -c 'if [ -x /usr/bin/zsh ]; then exec /usr/bin/zsh; else exec /usr/bin/bash; fi'";
+    const argv = try containerArgv(alloc, .{ .shell = value }, "/bin/bash");
+    defer alloc.free(argv);
+
+    try std.testing.expectEqual(@as(usize, 3), argv.len);
+    try std.testing.expectEqualStrings("/bin/sh", argv[0]);
+    try std.testing.expectEqualStrings("-c", argv[1]);
+    try std.testing.expectEqualStrings(value, argv[2]);
+}
+
+test "containerArgv: direct command runs as-is" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{ "/usr/bin/zsh", "-l" };
+    const argv = try containerArgv(alloc, .{ .direct = &args }, "/bin/bash");
+    defer alloc.free(argv);
+
+    try std.testing.expectEqual(@as(usize, 2), argv.len);
+    try std.testing.expectEqualStrings("/usr/bin/zsh", argv[0]);
+    try std.testing.expectEqualStrings("-l", argv[1]);
+}
 
 /// Transaction representing an in-flight container spawn handoff.
 ///
