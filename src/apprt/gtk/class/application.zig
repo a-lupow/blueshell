@@ -50,6 +50,7 @@ const PreferencesWindow = @import("preferences_window.zig").PreferencesWindow;
 const ProfileEditor = @import("profile_editor.zig").ProfileEditor;
 const palette_mod = @import("palette.zig");
 pub const PendingContainerSpawn = @import("container_spawn.zig").PendingContainerSpawn;
+const ContainerSpawnStore = @import("container_spawn.zig").ContainerSpawnStore;
 
 comptime {
     _ = ContainerClient.spawn;
@@ -269,8 +270,7 @@ pub const Application = extern struct {
 
         /// Active container spawn transaction holding the master PTY fd,
         /// tab title/icon metadata, and unique handoff token.
-        pending_container_spawn: ?PendingContainerSpawn = null,
-        next_container_spawn_token: u64 = 1,
+        container_spawns: ContainerSpawnStore = .{},
 
         /// Active GLib timeout id for the debounced reload trigger.
         /// Slider drags can fire value-changed 30+ times/sec; debouncing
@@ -1694,79 +1694,31 @@ pub const Application = extern struct {
         return if (priv.container_client) |*c| c else null;
     }
 
-    /// Stash a master_fd that the next Surface to initialize will adopt.
     /// Allocate a fresh, unique token for an in-flight container spawn transaction.
     pub fn allocContainerSpawnToken(self: *Self) u64 {
-        const priv = self.private();
-        const token = priv.next_container_spawn_token;
-        priv.next_container_spawn_token +%= 1;
-        if (priv.next_container_spawn_token == 0) {
-            priv.next_container_spawn_token = 1;
-        }
-        return token;
+        return self.private().container_spawns.allocToken();
     }
 
-    /// Set an active container spawn transaction. Any previously active
-    /// pending container spawn is cleaned up (closing its master fd and freeing strings)
-    /// to avoid descriptor leaks on supersession.
+    /// Set the active container spawn, freeing any older one.
     pub fn setPendingContainerSpawn(self: *Self, spawn: PendingContainerSpawn) void {
-        const priv = self.private();
-        if (priv.pending_container_spawn) |*existing| {
-            existing.deinit(std.heap.c_allocator);
-        }
-        priv.pending_container_spawn = spawn;
+        self.private().container_spawns.set(std.heap.c_allocator, spawn);
     }
 
-    /// Read and transfer ownership of the master_fd for a pending container spawn,
-    /// ONLY if the token matches. Returns null if token doesn't match or no spawn is active.
-    /// Does not deinit metadata or clear the transaction itself yet; takePendingContainerMetadata
-    /// consumes the metadata and cleans up the transaction.
+    /// Hand the master fd to the surface whose token matches.
     pub fn takePendingContainerMasterFd(self: *Self, token: u64) ?c_int {
-        const priv = self.private();
-        if (priv.pending_container_spawn) |*spawn| {
-            if (spawn.token == token) {
-                return spawn.takeMasterFd();
-            }
-        }
-        return null;
+        return self.private().container_spawns.takeMasterFd(std.heap.c_allocator, token);
     }
 
-    pub const ContainerMetadata = struct {
-        title: ?[:0]const u8 = null,
-        icon: ?[:0]const u8 = null,
-    };
+    pub const ContainerMetadata = ContainerSpawnStore.Metadata;
 
-    /// Consume metadata (title and icon) from the pending container spawn matching token.
-    /// If token matches, the metadata strings are transferred to the caller and the
-    /// transaction is removed from the application. Any untaken master_fd is closed.
+    /// Hand title/icon to the window; caller frees them with c_allocator.
     pub fn takePendingContainerMetadata(self: *Self, token: u64) ?ContainerMetadata {
-        const priv = self.private();
-        if (priv.pending_container_spawn) |*spawn| {
-            if (spawn.token == token) {
-                const meta = ContainerMetadata{
-                    .title = spawn.title,
-                    .icon = spawn.icon,
-                };
-                spawn.title = null;
-                spawn.icon = null;
-                spawn.deinit(std.heap.c_allocator);
-                priv.pending_container_spawn = null;
-                return meta;
-            }
-        }
-        return null;
+        return self.private().container_spawns.takeMetadata(std.heap.c_allocator, token);
     }
 
-    /// Discard and clean up any pending container spawn matching token.
-    /// Used if tab creation or adoption fails before completion.
+    /// Discard the pending spawn matching token (tab creation failed).
     pub fn abortPendingContainerSpawn(self: *Self, token: u64) void {
-        const priv = self.private();
-        if (priv.pending_container_spawn) |*spawn| {
-            if (spawn.token == token) {
-                spawn.deinit(std.heap.c_allocator);
-                priv.pending_container_spawn = null;
-            }
-        }
+        self.private().container_spawns.abort(std.heap.c_allocator, token);
     }
 
     /// Trigger a config reload from any caller, debounced 300ms. The
@@ -2012,10 +1964,7 @@ pub const Application = extern struct {
             priv.bell_media = null;
         }
 
-        if (priv.pending_container_spawn) |*spawn| {
-            spawn.deinit(std.heap.c_allocator);
-            priv.pending_container_spawn = null;
-        }
+        priv.container_spawns.deinit(std.heap.c_allocator);
 
         gobject.Object.virtual_methods.dispose.call(
             Class.parent,
