@@ -77,6 +77,7 @@ All Ptyxis UI code lives under `src/apprt/gtk/`:
 | `class/osc_palette.zig` | Per-surface palette overrides via OSC sequences |
 | `class/agent_monitor.zig` | Pure agent-activity state machine and pattern tables |
 | `class/surface_agent.zig` | GTK side of agent awareness (per-surface watch, tab badge, notifications) |
+| `class/window_leader.zig` | Ptyxis-style header colors (superuser / remote / container window CSS class) |
 | `class/preferences_logic.zig` | Pure preferences logic, unit-tested in CI |
 | `ui/1.5/preferences-window.blp` | Blueprint for the preferences window |
 | `ui/1.5/profile-editor.blp` | Blueprint for the profile editor |
@@ -352,7 +353,7 @@ The following workflows are actively maintained and run in the `tuna-os/blueshel
 
 | Workflow | File | Trigger | Purpose & Notes |
 | --- | --- | --- | --- |
-| **ptyxis-tests** | `ptyxis-tests.yml` | Push (`ptyxis-port`), PR, dispatch | **Primary CI gate**. Runs Zig formatting (`zig fmt --check`), unit & integration tests (`config_bridge`, `profile_store`, `preferences_logic`, `agent_monitor`, shell integration/flatpak host), vendored `ptyxis-agent` meson tests, headless UI smoke test (`test/ui/smoke.sh`), and captures screenshot walkthroughs (`test/ui/walkthrough.sh`). On push to `ptyxis-port`, commits walkthrough shots to the `screenshots` branch. |
+| **ptyxis-tests** | `ptyxis-tests.yml` | Push (`ptyxis-port`), PR, dispatch | **Primary CI gate**. Runs Zig formatting (`zig fmt --check`), unit & integration tests (`config_bridge`, `profile_store`, `preferences_logic`, `agent_monitor`, `window_leader`, shell integration/flatpak host), vendored `ptyxis-agent` meson tests, headless UI smoke test (`test/ui/smoke.sh`), and captures screenshot walkthroughs (`test/ui/walkthrough.sh`). On push to `ptyxis-port`, commits walkthrough shots to the `screenshots` branch. |
 | **Blueshell Flatpak** | `ghostty-ptyxis.yml` | Push (`ptyxis-port`), dispatch | Builds the standalone Flatpak bundle (`blueshell.flatpak`) using `flatpak-builder` in GNOME 48 container and uploads it as an artifact. |
 | **Publish Flatpak** | `publish-flatpak.yml` | Push (`ptyxis-port`, `v*` tags), dispatch | Native multi-arch build (`x86_64` on `ubuntu-24.04`, `aarch64` on `ubuntu-24.04-arm`). Pushes OCI image to GHCR (`ghcr.io/tuna-os/blueshell`), exports per-arch tarballs for release bundles, and updates the TunaOS Flatpak index (`tunaos.org/flatpak`) via `FLATPAK_INDEX_TOKEN`. |
 | **Publish Ghostty Flatpak** | `publish-ghostty-flatpak.yml` | Cron (Sundays 05:00 UTC), dispatch, PR (paths: `flatpak/ghostty-stock/**`) | Builds and republishes stock upstream Ghostty (`com.mitchellh.ghostty`) pinned at a known-good commit to the TunaOS Flatpak remote, alongside Blueshell. |

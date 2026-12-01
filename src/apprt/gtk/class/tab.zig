@@ -286,6 +286,10 @@ pub const Tab = extern struct {
     /// closureComputedTitle. Used by the container-spawn flow to mark
     /// a tab as belonging to a specific container without suppressing
     /// the shell's OSC 1/2 title updates.
+    pub fn getTitlePrefix(self: *Self) ?[:0]const u8 {
+        return self.private().title_prefix;
+    }
+
     pub fn setTitlePrefix(self: *Self, prefix: ?[:0]const u8) void {
         const priv = self.private();
         if (priv.title_prefix) |v| glib.free(@ptrCast(@constCast(v)));
