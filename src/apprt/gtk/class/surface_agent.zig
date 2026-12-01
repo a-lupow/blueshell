@@ -225,7 +225,7 @@ pub const AgentWatch = struct {
 };
 
 /// Read /proc/<pid>/<name> into buf. Linux only.
-fn readProcFile(pid: std.posix.pid_t, comptime name: []const u8, buf: []u8) ?[]u8 {
+pub fn readProcFile(pid: std.posix.pid_t, comptime name: []const u8, buf: []u8) ?[]u8 {
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrint(
         &path_buf,
@@ -238,13 +238,9 @@ fn readProcFile(pid: std.posix.pid_t, comptime name: []const u8, buf: []u8) ?[]u
     return buf[0..n];
 }
 
-/// Return the configured agent name matching the pty's foreground
-/// process, or null. The returned slice points into `buf`.
-fn detectForegroundAgent(
-    core_surface: *CoreSurface,
-    names: []const [:0]const u8,
-    buf: []u8,
-) ?[]const u8 {
+/// The process group in the foreground of `core_surface`'s pty, or null
+/// when unavailable (non-Linux, no pty, ioctl failure).
+pub fn foregroundPgrp(core_surface: *CoreSurface) ?std.posix.pid_t {
     // Foreground process inspection relies on /proc.
     if (comptime builtin.os.tag != .linux) return null;
 
@@ -265,6 +261,18 @@ fn detectForegroundAgent(
     );
     if (rc != 0) return null;
     if (pgrp <= 0) return null;
+
+    return pgrp;
+}
+
+/// Return the configured agent name matching the pty's foreground
+/// process, or null. The returned slice points into `buf`.
+fn detectForegroundAgent(
+    core_surface: *CoreSurface,
+    names: []const [:0]const u8,
+    buf: []u8,
+) ?[]const u8 {
+    const pgrp = foregroundPgrp(core_surface) orelse return null;
 
     var comm_buf: [64]u8 = undefined;
     const comm = std.mem.trimEnd(

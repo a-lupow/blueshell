@@ -110,6 +110,13 @@ and three call sites: `priv.agent.stop()` in `dispose`,
 `priv.agent.start(...)` at the end of `propConfig`, and
 `priv.agent.acknowledge(...)` in `updateFocus`.
 
+Ptyxis-style header colors live in the fork-owned `window_leader.zig`.
+`window.zig` keeps one `Private` field (`leader_timer`), the
+`leaderTick`/`syncLeaderKind` pair, a timer start at the end of `init`,
+its removal in `dispose`, a `window_leader.loadCss(...)` call at the top of
+`syncAppearance`, and a `syncLeaderKind()` call in
+`tabViewSelectedPage`. `tab.zig` adds `getTitlePrefix`.
+
 **Resolution recipe:** keep the call sites; if upstream restructures
 `propConfig`, `dispose` or `updateFocus`, move the one-line calls to the
 equivalent place. The agent logic itself never conflicts.

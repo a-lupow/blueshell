@@ -1258,6 +1258,14 @@ command: ?Command = null,
 /// Defaults to false.
 @"agent-colors": bool = false,
 
+/// Tint the window header bar Ptyxis-style based on what the active tab is
+/// running, using the theme's palette: red (`palette` 1) when the
+/// foreground process runs as root (e.g. `sudo`), magenta (5) for remote
+/// sessions (`ssh`, `mosh`, `telnet`, ...), and blue (4) for tabs opened
+/// in a container. Only supported on the
+/// GTK (Linux) apprt. Defaults to true.
+@"window-title-colors": bool = true,
+
 /// If command finished notifications are enabled, this controls how the user is
 /// notified.
 ///

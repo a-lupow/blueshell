@@ -25,6 +25,7 @@ const Common = @import("../class.zig").Common;
 const Config = @import("config.zig").Config;
 const Application = @import("application.zig").Application;
 const PtyxisContainer = @import("container_object.zig").Container;
+const window_leader = @import("window_leader.zig");
 const CloseConfirmationDialog = @import("close_confirmation_dialog.zig").CloseConfirmationDialog;
 const SplitTree = @import("split_tree.zig").SplitTree;
 const Surface = @import("surface.zig").Surface;
@@ -271,6 +272,9 @@ pub const Window = extern struct {
         /// For now, this logic is more similar to our legacy GTK side.
         surface_init: bool = false,
 
+        /// Ptyxis-style header colors probe, see window_leader.zig.
+        leader_timer: ?c_uint = null,
+
         /// True if the running program requested a resize (see
         /// resizeSurface) that toplevelComputeSize should not override.
         resize_requested: bool = false,
@@ -394,6 +398,9 @@ pub const Window = extern struct {
         // config and such can affect our bindings which are setup initially
         // in initTemplate.
         self.syncAppearance();
+
+        // Ptyxis-style header colors (window-title-colors).
+        priv.leader_timer = glib.timeoutAdd(window_leader.tick_ms, leaderTick, self);
 
         // We need to do this so that the title initializes properly,
         // I think because its a dynamic getter.
@@ -681,6 +688,11 @@ pub const Window = extern struct {
     fn syncAppearance(self: *Self) void {
         const priv = self.private();
         const widget = self.as(gtk.Widget);
+
+        // Ptyxis-style header colors follow the theme palette.
+        if (priv.config) |config| {
+            window_leader.loadCss(widget, &config.get().palette.value);
+        }
 
         // Toggle style classes based on whether we're using CSDs or SSDs.
         //
@@ -1057,6 +1069,39 @@ pub const Window = extern struct {
         const priv = self.private();
         priv.window_decoration = new_;
         self.syncAppearance();
+    }
+
+    fn leaderTick(ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud orelse return 0));
+        self.syncLeaderKind();
+
+        return @intFromBool(glib.SOURCE_CONTINUE);
+    }
+
+    /// Apply the Ptyxis-style header color class for the active tab.
+    fn syncLeaderKind(self: *Self) void {
+        const widget = self.as(gtk.Widget);
+        const config = self.private().config orelse return;
+
+        if (!config.get().@"window-title-colors") {
+            window_leader.apply(widget, .none);
+
+            return;
+        }
+
+        const tab = self.getSelectedTab() orelse {
+            window_leader.apply(widget, .none);
+
+            return;
+        };
+        const in_container = tab.getTitlePrefix() != null;
+        var core: ?*CoreSurface = null;
+
+        if (tab.getActiveSurface()) |surface| {
+            core = surface.core();
+        }
+
+        window_leader.apply(widget, window_leader.probe(core, in_container));
     }
 
     /// Get the currently selected tab as a Tab object.
@@ -1484,6 +1529,13 @@ pub const Window = extern struct {
             priv.handle_active_state_source = null;
         }
 
+        if (priv.leader_timer) |v| {
+            if (glib.Source.remove(v) == 0) {
+                log.warn("unable to remove leader timer", .{});
+            }
+            priv.leader_timer = null;
+        }
+
         priv.command_palette.deinit();
 
         if (priv.config) |v| {
@@ -1826,6 +1878,9 @@ pub const Window = extern struct {
         // Setup our binding group. This ensures things like the title
         // are synced from the active tab.
         priv.tab_bindings.setSource(child.as(gobject.Object));
+
+        // Recolor the header immediately rather than on the next tick.
+        self.syncLeaderKind();
 
         // If the tab was previously marked as needing attention
         // (e.g. due to a bell character), we now unmark that
